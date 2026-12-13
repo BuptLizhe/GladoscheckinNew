@@ -2,6 +2,11 @@ name: auto check
 
 on:
   workflow_dispatch:
+    inputs:
+      test_browser:
+        description: 'Test the browser even if already checked in today'
+        type: boolean
+        default: false
   push:
     branches: [ main ]
     paths-ignore:
@@ -35,8 +40,9 @@ jobs:
 
     # 执行签到脚本
     - name: running checkin
-      run: python checkin.py
+      run: python -u checkin.py
       env:
+        TEST_BROWSER: ${{ inputs.test_browser }}
         SENDKEY: ${{ secrets.SENDKEY }}
         COOKIES: ${{ secrets.COOKIES }}
 
