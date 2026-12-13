@@ -1,95 +1,108 @@
-import requests
-import json
 import os
 
+import requests
 from pypushdeer import PushDeer
 
-# -------------------------------------------------------------------------------------------
-# github workflows
-# -------------------------------------------------------------------------------------------
-if __name__ == '__main__':
-    # pushdeer key 申请地址 https://www.pushdeer.com/product.html
-    sckey = os.environ.get("SENDKEY", "")
 
-    # 推送内容
-    title = ""
-    success, fail, repeats = 0, 0, 0        # 成功账号数量 失败账号数量 重复签到账号数量
-    context = ""
+ORIGIN = "https://glados.space"
+USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36"
+)
 
-    # glados账号cookie 直接使用数组 如果使用环境变量需要字符串分割一下
-    cookies = os.environ.get("COOKIES", []).split("&")
-    if cookies[0] != "":
 
-        check_in_url = "https://glados.space/api/user/checkin"        # 签到地址
-        status_url = "https://glados.space/api/user/status"          # 查看账户状态
+class CheckinError(Exception):
+    """Only include diagnostics safe for public Actions logs."""
 
-        referer = 'https://glados.space/console/checkin'
-        origin = "https://glados.space"
-        useragent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36"
-        payload = {
-            'token': 'glados.one'
-        }
-        
-        for cookie in cookies:
-            checkin = requests.post(check_in_url, headers={'cookie': cookie, 'referer': referer, 'origin': origin,
-                                    'user-agent': useragent, 'content-type': 'application/json;charset=UTF-8'}, data=json.dumps(payload))
-            state = requests.get(status_url, headers={
-                                'cookie': cookie, 'referer': referer, 'origin': origin, 'user-agent': useragent})
 
-            message_status = ""
-            points = 0
-            message_days = ""
-            
-            
-            if checkin.status_code == 200:
-                # 解析返回的json数据
-                result = checkin.json()     
-                # 获取签到结果
-                check_result = result.get('message')
-                points = result.get('points')
+def request_json(session, method, endpoint, **kwargs):
+    try:
+        response = session.request(
+            method, f"{ORIGIN}/api/user/{endpoint}", timeout=(10, 20),
+            allow_redirects=False, **kwargs
+        )
+    except (requests.RequestException, ValueError) as exc:
+        raise CheckinError(f"{endpoint}: {type(exc).__name__}") from None
+    if response.status_code != 200:
+        raise CheckinError(f"{endpoint}: HTTP {response.status_code}")
+    try:
+        body = response.json()
+    except ValueError:
+        raise CheckinError(f"{endpoint}: invalid JSON") from None
+    if not isinstance(body, dict):
+        raise CheckinError(f"{endpoint}: unexpected JSON format")
+    return body
 
-                # 获取账号当前状态
-                result = state.json()
-                # 获取剩余时间
-                leftdays = int(float(result['data']['leftDays']))
-                # 获取账号email
-                email = result['data']['email']
-                
-                print(check_result)
-                if "Checkin! Got" in check_result:
-                    success += 1
-                    message_status = "签到成功，会员点数 + " + str(points)
-                elif "Checkin Repeats!" in check_result:
-                    repeats += 1
-                    message_status = "重复签到，明天再来"
-                else:
-                    fail += 1
-                    message_status = "签到失败，请检查..."
 
-                if leftdays is not None:
-                    message_days = f"{leftdays} 天"
-                else:
-                    message_days = "error"
-            else:
-                email = ""
-                message_status = "签到请求URL失败, 请检查..."
-                message_days = "error"
+def diagnostic(body):
+    code = body.get("code")
+    code = code if isinstance(code, int) else "unknown"
+    message = str(body.get("message", "")).lower()
+    if any(word in message for word in ("login", "log in", "cookie", "unauthorized", "登录")):
+        return f"code={code}, login required; refresh COOKIES"
+    return f"code={code}"
 
-            context += "账号: " + email + ", P: " + str(points) +", 剩余: " + message_days + " | "
 
-        # 推送内容 
-        title = f'Glados, 成功{success},失败{fail},重复{repeats}'
-        print("Send Content:" + "\n", context)
-        
+def check_account(cookie):
+    with requests.Session() as session:
+        session.headers.update({
+            "Cookie": cookie, "User-Agent": USER_AGENT,
+            "Origin": ORIGIN, "Referer": f"{ORIGIN}/console/checkin",
+        })
+        result = request_json(session, "POST", "checkin", json={"token": "glados.one"})
+        status = request_json(session, "GET", "status")
+
+    data = status.get("data")
+    if not isinstance(data, dict) or not data:
+        raise CheckinError(
+            f"status: missing data ({diagnostic(status)}); checkin: {diagnostic(result)}. "
+            "Check COOKIES and User-Agent."
+        )
+    message = str(result.get("message", "")).strip()
+    if message.startswith("Checkin! Got"):
+        outcome = "签到成功"
+    elif message.startswith(("Checkin Repeats!", "Today's observation logged")):
+        outcome = "今日已签到"
     else:
-        # 推送内容 
-        title = f'# 未找到 cookies!'
+        raise CheckinError(f"checkin: unrecognized result ({diagnostic(result)})")
 
-    
-    # 推送消息
-    # 未设置 sckey 则不进行推送
-    if not sckey:
-        print("Not push")
-    else:
-        pushdeer = PushDeer(pushkey=sckey) 
-        pushdeer.send_text(title, desp=context)
+    try:
+        days = f"{int(float(data.get('leftDays')))} 天"
+    except (ValueError, TypeError, OverflowError):
+        days = "未知"
+    points = result.get("points", 0)
+    details = f"{data.get('email', '')} | {outcome} | P: {points} | 剩余: {days}"
+    return outcome, details
+
+
+def main():
+    cookies = [c.strip() for c in os.getenv("COOKIES", "").split("&") if c.strip()]
+    if not cookies:
+        raise SystemExit("COOKIES is empty. Set the repository secret before running.")
+
+    counts = {"签到成功": 0, "今日已签到": 0, "签到失败": 0}
+    details = []
+    for index, cookie in enumerate(cookies, 1):
+        try:
+            outcome, detail = check_account(cookie)
+            print(f"账号 {index}: {outcome}")
+        except CheckinError as exc:
+            outcome = "签到失败"
+            detail = f"账号 {index}: {outcome} ({exc})"
+            print(f"::error::{detail}")
+        counts[outcome] += 1
+        details.append(detail)
+
+    title = "GLaDOS | " + ", ".join(f"{key} {value}" for key, value in counts.items())
+    print(title)
+    pushkey = os.getenv("SENDKEY")
+    if pushkey:
+        try:
+            PushDeer(pushkey=pushkey).send_text(title, desp="\n".join(details))
+        except Exception as exc:
+            raise SystemExit(f"PushDeer: {type(exc).__name__}") from None
+    return 1 if counts["签到失败"] else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
