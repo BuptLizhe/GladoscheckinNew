@@ -66,6 +66,88 @@ def daily_points(session, today):
     raise CheckinError(f"未找到 {today} 的有效签到明细，请核对 {CHECKIN_PAGE}")
 
 
+def submit_from_page(page):
+    # Wait for the site to finish loading. Its initial Checkin button can be transient.
+    statuses = {}
+    submitted = False
+
+    def observe(response):
+        path = response.url.split("?")[0]
+        for name in ("status", "checkin/challenge", "points/trend"):
+            if path == f"{ORIGIN}/api/user/{name}":
+                statuses[name] = response.status
+
+    def is_submission(request):
+        return request.method == "POST" and request.url.split("?")[0] == f"{ORIGIN}/api/user/checkin"
+
+    def track_post(request):
+        nonlocal submitted
+        if is_submission(request):
+            submitted = True
+
+    page.on("response", observe)
+    page.on("request", track_post)
+    nav = page.goto(CHECKIN_PAGE, wait_until="domcontentloaded", timeout=30000)
+    if not nav or not nav.ok:
+        raise CheckinError(f"签到页加载失败，HTTP {nav.status if nav else 'unknown'}")
+
+    button = page.get_by_role("button", name=re.compile(r"^Check[ -]?in$", re.I), disabled=False)
+    verify = page.get_by_text("Verification required", exact=True).first
+    done = page.get_by_text("Done for today", exact=True).first
+    started = time.monotonic()
+    stable_since = None
+    next_report = 5
+    while True:
+        elapsed = time.monotonic() - started
+        ready = statuses.get("checkin/challenge") == 200 and statuses.get("status") == 200
+        verifying = verify.is_visible()
+        enabled = ready and not verifying and button.count() == 1 and button.is_visible()
+        if not enabled:
+            stable_since = None
+        elif stable_since is None:
+            stable_since = elapsed
+        elif elapsed - stable_since >= 1:
+            break
+        if elapsed >= next_report:
+            print(f"等待 {int(elapsed)} 秒，接口状态 {statuses}，需要验证={verifying}，"
+                  f"按钮就绪={enabled}，已完成提示={done.is_visible()}", flush=True)
+            next_report = 20 if next_report == 5 else 60
+        if elapsed >= 60:
+            if verifying:
+                raise CheckinError(f"等待 60 秒后仍需真人验证，未提交签到。请打开 {CHECKIN_PAGE}")
+            if done.is_visible():
+                raise CheckinError("官网已显示今日完成，无法验证新的签到请求")
+            raise CheckinError(f"60 秒内未出现可用的签到按钮，请检查 {CHECKIN_PAGE}")
+        page.wait_for_timeout(500)
+
+    if not page.url.startswith(CHECKIN_PAGE):
+        raise CheckinError("签到页面发生跳转，请检查 COOKIES")
+    print(f"签到按钮在 {elapsed:.1f} 秒后就绪，准备提交一次", flush=True)
+    try:
+        with page.expect_response(lambda r: is_submission(r.request), timeout=20000) as pending:
+            button.click(timeout=8000)
+        response = pending.value
+    except BrowserTimeout:
+        stage = "已发出请求，等待响应超时" if submitted else "未发出请求，签到按钮操作超时"
+        raise CheckinError(stage) from None
+    if response.status != 200:
+        raise CheckinError(f"签到请求 HTTP {response.status}")
+    try:
+        result = response.json()
+    except ValueError:
+        raise CheckinError("签到接口返回的内容不是 JSON") from None
+    if not isinstance(result, dict):
+        raise CheckinError("签到接口返回格式异常")
+    code = result.get("code")
+    repeated = result.get("repeated") is True
+    print(f"签到接口 HTTP 200，{diagnostic(result)}，repeated={repeated}")
+    if code == 6 and result.get("reason") == "bot":
+        raise CheckinError("GLaDOS 拒绝了自动签到请求（code=6, reason=bot）")
+    if code != 0 and not (code == 1 and repeated):
+        raise CheckinError(f"接口未确认签到，{diagnostic(result)}")
+    return repeated
+
+
 def submit_on_website(cookie):
     # Only press the official enabled Checkin button. Never interact with a CAPTCHA.
     cookies = []
@@ -78,24 +160,7 @@ def submit_on_website(cookie):
         with playwright.chromium.launch(channel="chrome") as browser:
             context = browser.new_context(user_agent=USER_AGENT, timezone_id="Asia/Hong_Kong")
             context.add_cookies(cookies)
-            page = context.new_page()
-            page.goto(CHECKIN_PAGE, wait_until="domcontentloaded", timeout=30000)
-            button = page.get_by_role("button", name=re.compile(r"^Check[ -]?in$", re.I),
-                                      disabled=False)
-            try:
-                button.wait_for(timeout=20000)
-            except BrowserTimeout:
-                if page.get_by_text("Verification required", exact=True).is_visible():
-                    raise CheckinError(f"需要真人验证，请打开 {CHECKIN_PAGE} 完成签到") from None
-                raise CheckinError(f"未找到可用的签到按钮，请检查 {CHECKIN_PAGE}") from None
-            if not page.url.startswith(ORIGIN + "/console/checkin"):
-                raise CheckinError("签到页面发生跳转，请检查 COOKIES")
-            button.click(timeout=5000)
-            try:
-                result = re.compile(r"Checkin! Got|Checkin Repeats!|Today's observation logged")
-                page.get_by_text(result).first.wait_for(timeout=12000)
-            except BrowserTimeout:
-                pass  # The dated ledger below is authoritative even if the wording changes.
+            return submit_from_page(context.new_page())
 
 
 def check_account(cookie):
@@ -111,11 +176,13 @@ def check_account(cookie):
             raise CheckinError(f"status: {diagnostic(status)}. 请检查 COOKIES 和 User-Agent")
 
         points = daily_points(session, today)
-        if points > 0:
+        test_browser = (os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch"
+                        and os.getenv("TEST_BROWSER") == "true")
+        if points > 0 and not test_browser:
             outcome = "今日已签到"
         else:
             try:
-                submit_on_website(cookie)
+                repeated = submit_on_website(cookie)
             except BrowserError as exc:
                 raise CheckinError(f"Chrome: {type(exc).__name__}，请检查 {CHECKIN_PAGE}") from None
             for delay in (0, 2, 5):
@@ -125,7 +192,7 @@ def check_account(cookie):
                     break
             else:
                 raise CheckinError(f"签到后未查到当日入账，请核实 {CHECKIN_PAGE}")
-            outcome = "签到成功"
+            outcome = "今日已签到" if repeated else "签到成功"
 
     try:
         days = f"{int(float(data.get('leftDays')))} 天"
