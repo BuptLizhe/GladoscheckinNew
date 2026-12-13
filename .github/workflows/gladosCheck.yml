@@ -1,4 +1,4 @@
-name: auto check
+name: GLaDOS 签到
 
 on:
   workflow_dispatch:
@@ -19,7 +19,7 @@ on:
 
 jobs:
   build:
-    name: glados checkin
+    name: 签到入口 https://glados.rocks/console/checkin
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
@@ -46,12 +46,19 @@ jobs:
         SENDKEY: ${{ secrets.SENDKEY }}
         COOKIES: ${{ secrets.COOKIES }}
 
+    - name: 签到失败时显示手动签到链接
+      if: failure()
+      run: |
+        echo 'GLaDOS 签到未完成。[去签到](https://glados.rocks/console/checkin)' >> "$GITHUB_STEP_SUMMARY"
+
     - name: keep alive
       if: github.event_name != 'workflow_dispatch'
+      continue-on-error: true
       uses: liskin/gh-workflow-keepalive@v1
 
     - name: delete workflow runs
       if: github.event_name != 'workflow_dispatch'
+      continue-on-error: true
       uses: Mattraks/delete-workflow-runs@v2
       with:
         token: ${{ github.token }}
