@@ -4,10 +4,10 @@ import requests
 from pypushdeer import PushDeer
 
 
-ORIGIN = "https://glados.space"
+ORIGIN = "https://glados.rocks"
 USER_AGENT = (
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36"
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
 )
 
 
