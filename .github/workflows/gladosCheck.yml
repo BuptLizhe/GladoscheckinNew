@@ -2,11 +2,6 @@ name: auto check
 
 on:
   workflow_dispatch:
-    inputs:
-      compare_request:
-        description: 'Compare previous API response after verified daily credit'
-        type: boolean
-        default: false
   push:
     branches: [ main ]
     paths-ignore:
@@ -37,39 +32,6 @@ jobs:
     # 安装 python 库
     - name: install dependencies
       run: python -m pip install requests pypushdeer playwright
-
-    - name: Compare the previous check-in request (redacted)
-      if: github.event_name == 'workflow_dispatch' && inputs.compare_request
-      env:
-        COOKIES: ${{ secrets.COOKIES }}
-      run: |
-        python - <<'PY'
-        import os, re, requests
-        from datetime import datetime
-        from zoneinfo import ZoneInfo
-        from checkin import ORIGIN, USER_AGENT, CHECKIN_PAGE, daily_points, request_json
-
-        safe = set('a an api app access account action agent already and automated automation blocked bad bot browser busy captcha check checkin challenge client cloudflare code complete completed continue cookie current daily denied device detected do domain done error expired failed failure for forbidden from get glados human id in incorrect invalid is it later limit limited log login mismatch missing need needed no not nonce now observation of on one only or origin outdated page parameter parameters permission please point points proof provide rate refresh rejected reload repeat repeats request required requires retry return risk security session sign signature site status submit the this time timeout to today token tomorrow too try turnstile unauthorized unsupported update use user valid validation verification verified verify version via wait web website wrong you your'.split())
-        def diagnostic_words(text):
-            fields = re.findall('[a-z]+|[-_]', str(text or '').lower())[:22]
-            return ' '.join(w if w in safe or w in ('-', '_') else '?' for w in fields)
-
-        with requests.Session() as session:
-            cookie = os.environ.pop('COOKIES').split('&')[0].strip()
-            session.headers.update({'Cookie': cookie, 'User-Agent': USER_AGENT,
-                                    'Origin': ORIGIN, 'Referer': CHECKIN_PAGE})
-            today = datetime.now(ZoneInfo('Asia/Hong_Kong')).date().isoformat()
-            if daily_points(session, today) <= 0:
-                raise SystemExit('Comparison requires an existing check-in today')
-            body = request_json(session, 'POST', 'checkin', json={'token': 'glados.one'})
-            code = body.get('code')
-            print('HTTP 200, code:', code if type(code) is int else 'unknown')
-            for key in ('reason', 'message', 'error', 'msg'):
-                if isinstance(body.get(key), str):
-                    print(key, diagnostic_words(body[key]))
-            if isinstance(body.get('data'), dict):
-                print('data.reason', diagnostic_words(body['data'].get('reason')))
-        PY
 
     # 执行签到脚本
     - name: running checkin
